@@ -1,0 +1,101 @@
+From 38ef793a8c2fdddb2268b88d9e990c3ab91159f1 Mon Sep 17 00:00:00 2001
+From: rebase <rebase@local>
+Date: Tue, 8 Dec 2026 01:30:30 -0500
+Subject: [PATCH 2/2] logprob: compute extra top-k token ranks in Triton (port
+ of 0002)
+
+Port of aba60d2 onto main. Main's slow path builds logprob_token_ids
+with 1 + max(num_logprobs, max_per_req_token_ids) columns, so NUM_TOPK
+is num_cols (hoisted out of the slow path), not raw num_logprobs; the
+extra-rank loop starts at column 1 and is masked, keeping the fast path
+(NUM_TOPK==0 -> compile out) and single-column tensors safe.
+---
+ vllm/v1/worker/gpu/sample/logprob.py | 31 ++++++++++++++++++++++++----
+ 1 file changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/v1/worker/gpu/sample/logprob.py b/vllm/v1/worker/gpu/sample/logprob.py
+index 14cb7d6b..43054747 100644
+--- a/vllm/v1/worker/gpu/sample/logprob.py
++++ b/vllm/v1/worker/gpu/sample/logprob.py
+@@ -64,14 +64,16 @@ def _ranks_kernel(
+     output_ptr,
+     logits_ptr,
+     logits_stride,
+-    token_ids_ptr,
++    topk_indices_ptr,  # [batch_size, NUM_TOPK] (unused when NUM_TOPK == 0)
++    topk_indices_stride,
+     vocab_size,
++    NUM_TOPK: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
+ ):
+     req_idx = tl.program_id(0).to(tl.int64)
+     row_ptr = logits_ptr + req_idx * logits_stride
+ 
+-    token_id = tl.load(token_ids_ptr + req_idx)
++    token_id = tl.load(topk_indices_ptr + req_idx * topk_indices_stride)
+     x = tl.load(row_ptr + token_id)
+ 
+     n = 0
+@@ -79,6 +81,25 @@ def _ranks_kernel(
+         block = i + tl.arange(0, BLOCK_SIZE)
+         logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
+         n += tl.sum((logits >= x).to(tl.int32))
++
++    if NUM_TOPK > 0:
++        # Extra top-k ids for the token-rank output: count strictly-greater
++        # logits, with ties broken by index so the order is deterministic.
++        # Column 0 is the sampled token itself and is already counted
++        # (>= x); tie-break only the columns past it.
++        for j in range(1, NUM_TOPK, BLOCK_SIZE):
++            k = j + tl.arange(0, BLOCK_SIZE)
++            k_mask = k < NUM_TOPK
++            topk_id = tl.load(
++                topk_indices_ptr + req_idx * topk_indices_stride + k,
++                mask=k_mask,
++                other=0,
++            )
++            y = tl.load(row_ptr + topk_id, mask=k_mask, other=float("-inf"))
++            # NOTE: tl.sum(mask=...) is not supported on all Triton versions
++            # (3.8 rejects it); zero the masked lanes instead — same result,
++            # since the predicate is False for masked-out lanes anyway.
++            n += tl.sum(
++                tl.where(
++                    k_mask,
++                    (y > x) | ((y == x) & (topk_id < token_id)),
++                    False,
++                ).to(tl.int32)
++            )
+     tl.store(output_ptr + req_idx, n)
+ 
+ 
+@@ -122,6 +143,7 @@ def compute_topk_scores(
+     assert num_logprobs >= 0
+     batch_size, vocab_size = logits.shape
+ 
++    num_cols = max(num_logprobs, max_per_req_token_ids)
+     if max_per_req_token_ids == 0:
+         # Fast path: no request asked for custom logprob_token_ids.
+         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
+@@ -147,7 +169,6 @@ def compute_topk_scores(
+             # This tensor just used as an int32 pointer, data not accessed.
+             topk_token_ids = logprob_token_ids_state.token_ids.gpu
+ 
+-        num_cols = max(num_logprobs, max_per_req_token_ids)
+         logprob_token_ids = sampled_token_ids.new_zeros((batch_size, 1 + num_cols))
+         valid_mask = torch.zeros_like(logprob_token_ids, dtype=torch.bool)
+         _fill_logprob_token_ids_kernel[(batch_size,)](
+@@ -176,8 +197,10 @@ def compute_topk_scores(
+         token_ranks,
+         logits,
+         logits.stride(0),
+-        sampled_token_ids,
++        logprob_token_ids,
++        logprob_token_ids.stride(0),
+         vocab_size,
++        NUM_TOPK=num_cols,
+         BLOCK_SIZE=8192,
+     )
+     is_tensor = isinstance(cu_num_logits, torch.Tensor)
+-- 
+2.47.3
+
